@@ -49,6 +49,13 @@ type ExecutionSessionCloser interface {
 	CloseExecutionSession(sessionID string)
 }
 
+// SessionPrewarmingExecutor is an optional interface that provider executors can implement
+// to provide custom session warmup logic that differs from the standard Refresh flow.
+// When an executor does not implement this interface, the prewarmer falls back to Refresh.
+type SessionPrewarmingExecutor interface {
+	PrewarmSession(ctx context.Context, auth *Auth) (*Auth, error)
+}
+
 const (
 	// CloseAllExecutionSessionsID asks an executor to release all active execution sessions.
 	// Executors that do not support this marker may ignore it.
@@ -3551,6 +3558,12 @@ func (m *Manager) refreshAuth(ctx context.Context, id string) {
 		updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)
 	}
 	_, _ = m.Update(ctx, updated)
+}
+
+// RefreshAuth triggers a synchronous token/session refresh for the given auth ID.
+// It is intended for use by the session prewarmer and management API.
+func (m *Manager) RefreshAuth(ctx context.Context, id string) {
+	m.refreshAuth(ctx, id)
 }
 
 func (m *Manager) executorFor(provider string) ProviderExecutor {

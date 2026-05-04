@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/api"
+	"github.com/router-for-me/CLIProxyAPI/v6/internal/prewarmer"
 	_ "github.com/router-for-me/CLIProxyAPI/v6/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/runtime/executor"
@@ -89,6 +90,10 @@ type Service struct {
 
 	// wsGateway manages websocket Gemini providers.
 	wsGateway *wsrelay.Manager
+
+	// prewarmer manages background session pre-warming.
+	prewarmer       *prewarmer.SessionPrewarmer
+	prewarmerCancel context.CancelFunc
 }
 
 // RegisterUsagePlugin registers a usage plugin on the global usage manager.
@@ -98,6 +103,15 @@ type Service struct {
 //   - plugin: The usage plugin to register
 func (s *Service) RegisterUsagePlugin(plugin usage.Plugin) {
 	usage.RegisterPlugin(plugin)
+}
+
+// PrewarmerInstance returns the session prewarmer if it is enabled and running.
+// Returns nil when the prewarmer is disabled or not yet started.
+func (s *Service) PrewarmerInstance() *prewarmer.SessionPrewarmer {
+	if s == nil {
+		return nil
+	}
+	return s.prewarmer
 }
 
 // newDefaultAuthManager creates a default authentication manager with all supported providers.
@@ -713,6 +727,28 @@ func (s *Service) Run(ctx context.Context) error {
 		log.Infof("core auth auto-refresh started (interval=%s)", interval)
 	}
 
+	// Start session prewarmer if enabled.
+	s.cfgMu.RLock()
+	pwCfg := s.cfg.SessionPrewarmer
+	s.cfgMu.RUnlock()
+	if pwCfg.Enabled && s.coreManager != nil {
+		pw, errPw := prewarmer.New(prewarmer.Deps{
+			Manager: s.coreManager,
+			Config:  &pwCfg,
+		})
+		if errPw != nil {
+			log.Warnf("session prewarmer configuration error (disabled): %v", errPw)
+		} else {
+			pwCtx, pwCancel := context.WithCancel(context.Background())
+			s.prewarmer = pw
+			s.prewarmerCancel = pwCancel
+			go pw.Run(pwCtx)
+			if s.server != nil {
+				s.server.SetSessionPrewarmer(pw)
+			}
+		}
+	}
+
 	select {
 	case <-ctx.Done():
 		log.Debug("service context cancelled, shutting down...")
@@ -742,6 +778,12 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 
 		// legacy refresh loop removed; only stopping core auth manager below
+
+		// Stop the session prewarmer if running.
+		if s.prewarmerCancel != nil {
+			s.prewarmerCancel()
+			s.prewarmerCancel = nil
+		}
 
 		if s.watcherCancel != nil {
 			s.watcherCancel()
