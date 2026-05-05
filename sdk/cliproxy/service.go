@@ -92,6 +92,7 @@ type Service struct {
 	wsGateway *wsrelay.Manager
 
 	// prewarmer manages background session pre-warming.
+	prewarmerMu     sync.Mutex
 	prewarmer       *prewarmer.SessionPrewarmer
 	prewarmerCancel context.CancelFunc
 }
@@ -111,7 +112,54 @@ func (s *Service) PrewarmerInstance() *prewarmer.SessionPrewarmer {
 	if s == nil {
 		return nil
 	}
+	s.prewarmerMu.Lock()
+	defer s.prewarmerMu.Unlock()
 	return s.prewarmer
+}
+
+func (s *Service) applySessionPrewarmerConfig(cfg config.SessionPrewarmerConfig) {
+	if s == nil {
+		return
+	}
+
+	s.prewarmerMu.Lock()
+	defer s.prewarmerMu.Unlock()
+
+	if !cfg.Enabled || s.coreManager == nil {
+		s.stopSessionPrewarmerLocked()
+		return
+	}
+	if s.prewarmer != nil {
+		return
+	}
+
+	pw, err := prewarmer.New(prewarmer.Deps{
+		Manager: s.coreManager,
+		Config:  &cfg,
+	})
+	if err != nil {
+		log.Warnf("session prewarmer configuration error (disabled): %v", err)
+		return
+	}
+
+	pwCtx, pwCancel := context.WithCancel(context.Background())
+	s.prewarmer = pw
+	s.prewarmerCancel = pwCancel
+	go pw.Run(pwCtx)
+	if s.server != nil {
+		s.server.SetSessionPrewarmer(pw)
+	}
+}
+
+func (s *Service) stopSessionPrewarmerLocked() {
+	if s.prewarmerCancel != nil {
+		s.prewarmerCancel()
+	}
+	s.prewarmerCancel = nil
+	s.prewarmer = nil
+	if s.server != nil {
+		s.server.SetSessionPrewarmer(nil)
+	}
 }
 
 // newDefaultAuthManager creates a default authentication manager with all supported providers.
@@ -700,6 +748,7 @@ func (s *Service) Run(ctx context.Context) error {
 			s.coreManager.SetOAuthModelAlias(newCfg.OAuthModelAlias)
 		}
 		s.rebindExecutors()
+		s.applySessionPrewarmerConfig(newCfg.SessionPrewarmer)
 	}
 
 	watcherWrapper, err = s.watcherFactory(s.configPath, s.cfg.AuthDir, reloadCallback)
@@ -731,23 +780,7 @@ func (s *Service) Run(ctx context.Context) error {
 	s.cfgMu.RLock()
 	pwCfg := s.cfg.SessionPrewarmer
 	s.cfgMu.RUnlock()
-	if pwCfg.Enabled && s.coreManager != nil {
-		pw, errPw := prewarmer.New(prewarmer.Deps{
-			Manager: s.coreManager,
-			Config:  &pwCfg,
-		})
-		if errPw != nil {
-			log.Warnf("session prewarmer configuration error (disabled): %v", errPw)
-		} else {
-			pwCtx, pwCancel := context.WithCancel(context.Background())
-			s.prewarmer = pw
-			s.prewarmerCancel = pwCancel
-			go pw.Run(pwCtx)
-			if s.server != nil {
-				s.server.SetSessionPrewarmer(pw)
-			}
-		}
-	}
+	s.applySessionPrewarmerConfig(pwCfg)
 
 	select {
 	case <-ctx.Done():
@@ -780,10 +813,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		// legacy refresh loop removed; only stopping core auth manager below
 
 		// Stop the session prewarmer if running.
-		if s.prewarmerCancel != nil {
-			s.prewarmerCancel()
-			s.prewarmerCancel = nil
-		}
+		s.prewarmerMu.Lock()
+		s.stopSessionPrewarmerLocked()
+		s.prewarmerMu.Unlock()
 
 		if s.watcherCancel != nil {
 			s.watcherCancel()

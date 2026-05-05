@@ -598,6 +598,13 @@ func ProviderRefreshLead(provider string, runtime any) *time.Duration {
 
 func parseTimeValue(v any) (time.Time, bool) {
 	switch value := v.(type) {
+	case time.Time:
+		return value, true
+	case *time.Time:
+		if value != nil {
+			return *value, true
+		}
+		return time.Time{}, false
 	case string:
 		s := strings.TrimSpace(value)
 		if s == "" {
