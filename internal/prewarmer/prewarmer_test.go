@@ -2,6 +2,7 @@ package prewarmer
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -412,6 +413,104 @@ func TestFormatSchedules(t *testing.T) {
 	}
 	if result[1] != "23:00" {
 		t.Errorf("expected 23:00, got %s", result[1])
+	}
+}
+
+func TestMarkScheduleFiredDeduplicatesSameDay(t *testing.T) {
+	mgr := coreauth.NewManager(nil, nil, nil)
+	pw, err := New(Deps{Manager: mgr, Config: &config.SessionPrewarmerConfig{Enabled: true}})
+	if err != nil {
+		t.Fatalf("failed to create prewarmer: %v", err)
+	}
+
+	now := time.Date(2026, 5, 5, 14, 30, 0, 0, time.UTC)
+	if !pw.markScheduleFired("14:30", now) {
+		t.Fatal("first schedule fire should be marked")
+	}
+	if pw.markScheduleFired("14:30", now.Add(time.Minute)) {
+		t.Fatal("same-day schedule fire should be deduped")
+	}
+	if !pw.markScheduleFired("14:30", now.Add(24*time.Hour)) {
+		t.Fatal("next-day schedule fire should be allowed")
+	}
+}
+
+func TestValidatePrewarmByIDReportsImmediateFailures(t *testing.T) {
+	mgr := coreauth.NewManager(nil, nil, nil)
+	pw, err := New(Deps{Manager: mgr, Config: &config.SessionPrewarmerConfig{Enabled: true, SkipIfAccountDisabled: true}})
+	if err != nil {
+		t.Fatalf("failed to create prewarmer: %v", err)
+	}
+
+	if err := pw.ValidatePrewarmByID("missing"); err == nil || !errors.Is(err, ErrAuthNotFound) {
+		t.Fatalf("expected ErrAuthNotFound, got %v", err)
+	}
+
+	_, err = mgr.Register(context.Background(), &coreauth.Auth{ID: "disabled", Provider: "codex", Disabled: true})
+	if err != nil {
+		t.Fatalf("failed to register auth: %v", err)
+	}
+	if err := pw.ValidatePrewarmByID("disabled"); err == nil || !errors.Is(err, ErrAuthNotEligible) {
+		t.Fatalf("expected ErrAuthNotEligible, got %v", err)
+	}
+
+	_, err = mgr.Register(context.Background(), &coreauth.Auth{ID: "no-executor", Provider: "codex", Metadata: map[string]any{"email": "test@example.com"}})
+	if err != nil {
+		t.Fatalf("failed to register auth: %v", err)
+	}
+	if err := pw.ValidatePrewarmByID("no-executor"); err == nil || !errors.Is(err, ErrExecutorNotFound) {
+		t.Fatalf("expected ErrExecutorNotFound, got %v", err)
+	}
+}
+
+func TestCheckAndFireScheduledReturnsDuringJitter(t *testing.T) {
+	mgr := coreauth.NewManager(nil, nil, nil)
+	pw, err := New(Deps{
+		Manager: mgr,
+		Config: &config.SessionPrewarmerConfig{
+			Enabled:   true,
+			Schedules: []string{"14:30"},
+			Timezone:  "UTC",
+			Jitter:    "1h",
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create prewarmer: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	start := time.Now()
+	pw.checkAndFireScheduled(ctx, time.Date(2026, 5, 5, 14, 30, 0, 0, time.UTC))
+	elapsed := time.Since(start)
+	cancel()
+
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("checkAndFireScheduled blocked for %v", elapsed)
+	}
+}
+
+func TestClearFailedExpiryFiresKeepsOnlySuccessfulAttempts(t *testing.T) {
+	mgr := coreauth.NewManager(nil, nil, nil)
+	pw, err := New(Deps{Manager: mgr, Config: &config.SessionPrewarmerConfig{Enabled: true}})
+	if err != nil {
+		t.Fatalf("failed to create prewarmer: %v", err)
+	}
+
+	successExpiry := time.Now().Add(-2 * time.Minute)
+	failedExpiry := successExpiry.Add(time.Minute)
+	pw.lastExpiryFired["success"] = successExpiry
+	pw.lastExpiryFired["failed"] = failedExpiry
+
+	pw.clearFailedExpiryFires(
+		map[string]time.Time{"success": successExpiry, "failed": failedExpiry},
+		map[string]error{"success": nil, "failed": errForTest("refresh failed")},
+	)
+
+	if _, ok := pw.lastExpiryFired["success"]; !ok {
+		t.Fatal("successful expiry fire should remain deduped")
+	}
+	if _, ok := pw.lastExpiryFired["failed"]; ok {
+		t.Fatal("failed expiry fire should be cleared for retry")
 	}
 }
 

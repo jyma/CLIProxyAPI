@@ -129,9 +129,6 @@ func (s *Service) applySessionPrewarmerConfig(cfg config.SessionPrewarmerConfig)
 		s.stopSessionPrewarmerLocked()
 		return
 	}
-	if s.prewarmer != nil {
-		return
-	}
 
 	pw, err := prewarmer.New(prewarmer.Deps{
 		Manager: s.coreManager,
@@ -139,9 +136,11 @@ func (s *Service) applySessionPrewarmerConfig(cfg config.SessionPrewarmerConfig)
 	})
 	if err != nil {
 		log.Warnf("session prewarmer configuration error (disabled): %v", err)
+		s.stopSessionPrewarmerLocked()
 		return
 	}
 
+	s.stopSessionPrewarmerLocked()
 	pwCtx, pwCancel := context.WithCancel(context.Background())
 	s.prewarmer = pw
 	s.prewarmerCancel = pwCancel

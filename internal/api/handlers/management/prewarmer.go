@@ -1,24 +1,28 @@
 package management
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/prewarmer"
 )
 
-// sessionPrewarmer is the prewarmer instance set by the server.
-// Access is synchronized through the management handler mutex.
-var sessionPrewarmer *prewarmer.SessionPrewarmer
+const manualPrewarmerTimeout = 30 * time.Minute
+
+var sessionPrewarmer atomic.Pointer[prewarmer.SessionPrewarmer]
 
 // SetSessionPrewarmer registers the prewarmer instance for management API endpoints.
 func SetSessionPrewarmer(pw *prewarmer.SessionPrewarmer) {
-	sessionPrewarmer = pw
+	sessionPrewarmer.Store(pw)
 }
 
 // GetSessionPrewarmerStatus returns the current session prewarmer status.
 func (h *Handler) GetSessionPrewarmerStatus(c *gin.Context) {
-	pw := sessionPrewarmer
+	pw := sessionPrewarmer.Load()
 	if pw == nil {
 		c.JSON(http.StatusOK, gin.H{
 			"enabled":  false,
@@ -32,18 +36,22 @@ func (h *Handler) GetSessionPrewarmerStatus(c *gin.Context) {
 
 // PostSessionPrewarmerRun triggers an immediate prewarm for all eligible accounts.
 func (h *Handler) PostSessionPrewarmerRun(c *gin.Context) {
-	pw := sessionPrewarmer
+	pw := sessionPrewarmer.Load()
 	if pw == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "session prewarmer is not enabled"})
 		return
 	}
-	go pw.RunNow(c.Request.Context())
+	ctx, cancel := context.WithTimeout(context.Background(), manualPrewarmerTimeout)
+	go func() {
+		defer cancel()
+		pw.RunNow(ctx)
+	}()
 	c.JSON(http.StatusOK, gin.H{"status": "prewarm triggered"})
 }
 
 // PostSessionPrewarmerRunByID triggers an immediate prewarm for a specific auth ID.
 func (h *Handler) PostSessionPrewarmerRunByID(c *gin.Context) {
-	pw := sessionPrewarmer
+	pw := sessionPrewarmer.Load()
 	if pw == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "session prewarmer is not enabled"})
 		return
@@ -53,9 +61,19 @@ func (h *Handler) PostSessionPrewarmerRunByID(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "auth id is required"})
 		return
 	}
+	if err := pw.ValidatePrewarmByID(authID); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, prewarmer.ErrAuthNotFound) {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, gin.H{"error": err.Error()})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), manualPrewarmerTimeout)
 	go func() {
-		if err := pw.PrewarmByID(c.Request.Context(), authID); err != nil {
-			// Error is logged by the prewarmer; nothing to report to the async caller.
+		defer cancel()
+		if err := pw.PrewarmByID(ctx, authID); err != nil {
 			_ = err
 		}
 	}()

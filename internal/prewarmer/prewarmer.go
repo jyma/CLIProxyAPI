@@ -6,6 +6,7 @@ package prewarmer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -15,6 +16,12 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
+)
+
+var (
+	ErrAuthNotFound     = errors.New("auth not found")
+	ErrAuthNotEligible  = errors.New("auth not eligible")
+	ErrExecutorNotFound = errors.New("executor not found")
 )
 
 const (
@@ -194,15 +201,31 @@ func (p *SessionPrewarmer) RunNow(ctx context.Context) {
 
 // PrewarmByID triggers an immediate prewarm for a single auth ID.
 func (p *SessionPrewarmer) PrewarmByID(ctx context.Context, authID string) error {
+	auth, err := p.prewarmAuthByID(authID)
+	if err != nil {
+		return err
+	}
+	return p.prewarmOne(ctx, auth)
+}
+
+func (p *SessionPrewarmer) ValidatePrewarmByID(authID string) error {
+	_, err := p.prewarmAuthByID(authID)
+	return err
+}
+
+func (p *SessionPrewarmer) prewarmAuthByID(authID string) (*coreauth.Auth, error) {
 	auth, ok := p.manager.GetByID(authID)
 	if !ok || auth == nil {
-		return fmt.Errorf("auth %q not found", authID)
+		return nil, fmt.Errorf("%w: %q", ErrAuthNotFound, authID)
 	}
 	if !p.eligible(auth) {
-		return fmt.Errorf("auth %q is not eligible for prewarm", authID)
+		return nil, fmt.Errorf("%w: %q", ErrAuthNotEligible, authID)
 	}
-	p.prewarmOne(ctx, auth)
-	return nil
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	if exec, ok := p.manager.Executor(provider); !ok || exec == nil {
+		return nil, fmt.Errorf("%w for provider %q", ErrExecutorNotFound, provider)
+	}
+	return auth, nil
 }
 
 // GetStatus returns the current prewarmer status for management API reporting.
@@ -256,24 +279,25 @@ func (p *SessionPrewarmer) checkAndFireScheduled(ctx context.Context, now time.T
 			continue
 		}
 
-		// Check if we already fired this schedule today.
-		p.mu.RLock()
-		lastFired, fired := p.lastFired[key]
-		p.mu.RUnlock()
-
-		if fired && lastFired.Year() == localNow.Year() &&
-			lastFired.YearDay() == localNow.YearDay() {
+		if !p.markScheduleFired(key, localNow) {
 			continue
 		}
 
-		// Mark as fired.
-		p.mu.Lock()
-		p.lastFired[key] = localNow
-		p.mu.Unlock()
-
 		p.logger.WithField("schedule", key).Info("schedule triggered")
-		p.applyJitterAndRun(ctx)
+		go p.applyJitterAndRun(ctx)
 	}
+}
+
+func (p *SessionPrewarmer) markScheduleFired(key string, localNow time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	lastFired, fired := p.lastFired[key]
+	if fired && lastFired.Year() == localNow.Year() && lastFired.YearDay() == localNow.YearDay() {
+		return false
+	}
+	p.lastFired[key] = localNow
+	return true
 }
 
 // checkAndFireAutoExpiry fires a per-account prewarm 1 minute after each account's session expires.
@@ -284,6 +308,7 @@ func (p *SessionPrewarmer) checkAndFireAutoExpiry(ctx context.Context, now time.
 	}
 
 	var toWarm []*coreauth.Auth
+	expiries := make(map[string]time.Time)
 
 	for _, auth := range auths {
 		if !p.eligible(auth) {
@@ -314,6 +339,7 @@ func (p *SessionPrewarmer) checkAndFireAutoExpiry(ctx context.Context, now time.
 		p.mu.Lock()
 		p.lastExpiryFired[auth.ID] = expiry
 		p.mu.Unlock()
+		expiries[auth.ID] = expiry
 
 		p.logger.WithFields(log.Fields{
 			"auth_id":  auth.ID,
@@ -329,32 +355,50 @@ func (p *SessionPrewarmer) checkAndFireAutoExpiry(ctx context.Context, now time.
 		return
 	}
 
-	// Apply jitter once if multiple accounts fire at the same check.
-	if p.jitter > 0 {
-		jitterDelay := time.Duration(rand.Int63n(int64(p.jitter)))
-		p.logger.WithField("jitter_delay", jitterDelay.String()).Debug("applying jitter delay")
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(jitterDelay):
-		}
-	}
-
-	p.prewarmAccounts(ctx, toWarm)
+	go p.applyJitterAndRunAutoExpiry(ctx, toWarm, expiries)
 }
 
 // applyJitterAndRun applies configured jitter then runs prewarmAll.
 func (p *SessionPrewarmer) applyJitterAndRun(ctx context.Context) {
-	if p.jitter > 0 {
-		jitterDelay := time.Duration(rand.Int63n(int64(p.jitter)))
-		p.logger.WithField("jitter_delay", jitterDelay.String()).Debug("applying jitter delay")
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(jitterDelay):
-		}
+	if !p.waitForJitter(ctx) {
+		return
 	}
 	p.prewarmAll(ctx)
+}
+
+func (p *SessionPrewarmer) applyJitterAndRunAutoExpiry(ctx context.Context, auths []*coreauth.Auth, expiries map[string]time.Time) {
+	if !p.waitForJitter(ctx) {
+		return
+	}
+	results := p.prewarmAccounts(ctx, auths)
+	p.clearFailedExpiryFires(expiries, results)
+}
+
+func (p *SessionPrewarmer) waitForJitter(ctx context.Context) bool {
+	if p.jitter <= 0 {
+		return true
+	}
+	jitterDelay := time.Duration(rand.Int63n(int64(p.jitter)))
+	p.logger.WithField("jitter_delay", jitterDelay.String()).Debug("applying jitter delay")
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(jitterDelay):
+		return true
+	}
+}
+
+func (p *SessionPrewarmer) clearFailedExpiryFires(expiries map[string]time.Time, results map[string]error) {
+	for id, expiry := range expiries {
+		if err, ok := results[id]; ok && err == nil {
+			continue
+		}
+		p.mu.Lock()
+		if lastFired, seen := p.lastExpiryFired[id]; seen && lastFired.Equal(expiry) {
+			delete(p.lastExpiryFired, id)
+		}
+		p.mu.Unlock()
+	}
 }
 
 // prewarmAll refreshes sessions for all eligible accounts.
@@ -375,35 +419,47 @@ func (p *SessionPrewarmer) prewarmAll(ctx context.Context) {
 }
 
 // prewarmAccounts refreshes sessions for the given list of accounts concurrently.
-func (p *SessionPrewarmer) prewarmAccounts(ctx context.Context, auths []*coreauth.Auth) {
+func (p *SessionPrewarmer) prewarmAccounts(ctx context.Context, auths []*coreauth.Auth) map[string]error {
+	results := make(map[string]error, len(auths))
 	if len(auths) == 0 {
 		p.logger.Debug("no eligible accounts for prewarm")
-		return
+		return results
 	}
 
 	p.logger.WithField("count", len(auths)).Info("prewarming eligible accounts")
 
-	// Use a semaphore for concurrency control.
 	sem := make(chan struct{}, p.maxConcurrency)
 	var wg sync.WaitGroup
+	var resultsMu sync.Mutex
 
 	for _, auth := range auths {
 		wg.Add(1)
 		go func(a *coreauth.Auth) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				resultsMu.Lock()
+				results[a.ID] = ctx.Err()
+				resultsMu.Unlock()
+				return
+			}
 
-			p.prewarmOne(ctx, a)
+			err := p.prewarmOne(ctx, a)
+			resultsMu.Lock()
+			results[a.ID] = err
+			resultsMu.Unlock()
 		}(auth)
 	}
 
 	wg.Wait()
 	p.logger.Info("prewarm run completed")
+	return results
 }
 
 // prewarmOne refreshes the session for a single auth entry.
-func (p *SessionPrewarmer) prewarmOne(ctx context.Context, auth *coreauth.Auth) {
+func (p *SessionPrewarmer) prewarmOne(ctx context.Context, auth *coreauth.Auth) error {
 	ctx, cancel := context.WithTimeout(ctx, p.requestTimeout)
 	defer cancel()
 
@@ -415,9 +471,10 @@ func (p *SessionPrewarmer) prewarmOne(ctx context.Context, auth *coreauth.Auth) 
 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
 	exec, ok := p.manager.Executor(provider)
 	if !ok || exec == nil {
+		err := fmt.Errorf("no executor for provider %q", provider)
 		logger.Warn("no executor registered, skipping prewarm")
-		p.updateAccountStatus(auth, nil, fmt.Errorf("no executor for provider %q", provider))
-		return
+		p.updateAccountStatus(auth, nil, err)
+		return err
 	}
 
 	// Prefer SessionPrewarmingExecutor if the executor implements it.
@@ -427,7 +484,7 @@ func (p *SessionPrewarmer) prewarmOne(ctx context.Context, auth *coreauth.Auth) 
 		if err != nil {
 			logger.WithError(err).Warn("PrewarmSession failed")
 			p.updateAccountStatus(auth, nil, err)
-			return
+			return err
 		}
 		if updated != nil {
 			now := time.Now()
@@ -440,7 +497,7 @@ func (p *SessionPrewarmer) prewarmOne(ctx context.Context, auth *coreauth.Auth) 
 		}
 		logger.Info("session prewarmed successfully via PrewarmSession")
 		p.updateAccountStatus(auth, timePtr(time.Now()), nil)
-		return
+		return nil
 	}
 
 	// Fall back to the standard Refresh path via the public RefreshAuth method.
@@ -452,14 +509,17 @@ func (p *SessionPrewarmer) prewarmOne(ctx context.Context, auth *coreauth.Auth) 
 	if exists && refreshed != nil && refreshed.LastError == nil {
 		logger.Info("session prewarmed successfully via Refresh")
 		p.updateAccountStatus(auth, timePtr(time.Now()), nil)
-	} else {
-		errMsg := "refresh failed"
-		if refreshed != nil && refreshed.LastError != nil {
-			errMsg = refreshed.LastError.Message
-		}
-		logger.WithField("error", errMsg).Warn("session prewarm via Refresh failed")
-		p.updateAccountStatus(auth, nil, fmt.Errorf("%s", errMsg))
+		return nil
 	}
+
+	errMsg := "refresh failed"
+	if refreshed != nil && refreshed.LastError != nil {
+		errMsg = refreshed.LastError.Message
+	}
+	err := fmt.Errorf("%s", errMsg)
+	logger.WithField("error", errMsg).Warn("session prewarm via Refresh failed")
+	p.updateAccountStatus(auth, nil, err)
+	return err
 }
 
 // eligible returns whether an auth entry should be prewarmed.
