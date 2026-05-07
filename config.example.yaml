@@ -404,3 +404,25 @@ nonstream-keepalive-interval: 0
 #       params: # JSON paths (gjson/sjson syntax) to remove from the payload
 #         - "generationConfig.thinkingConfig.thinkingBudget"
 #         - "generationConfig.responseJsonSchema"
+
+# Session prewarmer — opt-in background scheduler that keeps OAuth sessions warm.
+#
+# Default behaviour (no schedules): auto-expiry mode — each account is refreshed
+# 1 minute after its session expires. No configuration beyond `enabled: true` is needed.
+#
+# Scheduled mode: provide explicit wall-clock times (HH:MM). Useful when you know
+# exactly when quota resets (e.g., quota resets at 01:00 → schedule "01:05" and "06:00").
+#
+# session-prewarmer:
+#   enabled: true
+#   # timezone: "America/New_York"  # IANA timezone (default: system local timezone)
+#   # providers:                    # restrict to specific providers (empty = all OAuth providers)
+#   #   - codex
+#   # schedules:                    # HH:MM times to run prewarm; omit for auto-expiry mode
+#   #   - "01:05"
+#   #   - "06:00"
+#   # max-concurrency: 1            # concurrent prewarm operations (default: 1)
+#   # jitter: "2m"                  # random delay before each run (default: 0s)
+#   # request-timeout: "90s"        # per-account prewarm timeout (default: 90s)
+#   # skip-if-account-disabled: true
+#   # skip-if-known-quota-exhausted: true

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/api"
+	"github.com/router-for-me/CLIProxyAPI/v6/internal/prewarmer"
 	_ "github.com/router-for-me/CLIProxyAPI/v6/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/runtime/executor"
@@ -89,6 +90,11 @@ type Service struct {
 
 	// wsGateway manages websocket Gemini providers.
 	wsGateway *wsrelay.Manager
+
+	// prewarmer manages background session pre-warming.
+	prewarmerMu     sync.Mutex
+	prewarmer       *prewarmer.SessionPrewarmer
+	prewarmerCancel context.CancelFunc
 }
 
 // RegisterUsagePlugin registers a usage plugin on the global usage manager.
@@ -98,6 +104,61 @@ type Service struct {
 //   - plugin: The usage plugin to register
 func (s *Service) RegisterUsagePlugin(plugin usage.Plugin) {
 	usage.RegisterPlugin(plugin)
+}
+
+// PrewarmerInstance returns the session prewarmer if it is enabled and running.
+// Returns nil when the prewarmer is disabled or not yet started.
+func (s *Service) PrewarmerInstance() *prewarmer.SessionPrewarmer {
+	if s == nil {
+		return nil
+	}
+	s.prewarmerMu.Lock()
+	defer s.prewarmerMu.Unlock()
+	return s.prewarmer
+}
+
+func (s *Service) applySessionPrewarmerConfig(cfg config.SessionPrewarmerConfig) {
+	if s == nil {
+		return
+	}
+
+	s.prewarmerMu.Lock()
+	defer s.prewarmerMu.Unlock()
+
+	if !cfg.Enabled || s.coreManager == nil {
+		s.stopSessionPrewarmerLocked()
+		return
+	}
+
+	pw, err := prewarmer.New(prewarmer.Deps{
+		Manager: s.coreManager,
+		Config:  &cfg,
+	})
+	if err != nil {
+		log.Warnf("session prewarmer configuration error (disabled): %v", err)
+		s.stopSessionPrewarmerLocked()
+		return
+	}
+
+	s.stopSessionPrewarmerLocked()
+	pwCtx, pwCancel := context.WithCancel(context.Background())
+	s.prewarmer = pw
+	s.prewarmerCancel = pwCancel
+	go pw.Run(pwCtx)
+	if s.server != nil {
+		s.server.SetSessionPrewarmer(pw)
+	}
+}
+
+func (s *Service) stopSessionPrewarmerLocked() {
+	if s.prewarmerCancel != nil {
+		s.prewarmerCancel()
+	}
+	s.prewarmerCancel = nil
+	s.prewarmer = nil
+	if s.server != nil {
+		s.server.SetSessionPrewarmer(nil)
+	}
 }
 
 // newDefaultAuthManager creates a default authentication manager with all supported providers.
@@ -686,6 +747,7 @@ func (s *Service) Run(ctx context.Context) error {
 			s.coreManager.SetOAuthModelAlias(newCfg.OAuthModelAlias)
 		}
 		s.rebindExecutors()
+		s.applySessionPrewarmerConfig(newCfg.SessionPrewarmer)
 	}
 
 	watcherWrapper, err = s.watcherFactory(s.configPath, s.cfg.AuthDir, reloadCallback)
@@ -712,6 +774,12 @@ func (s *Service) Run(ctx context.Context) error {
 		s.coreManager.StartAutoRefresh(context.Background(), interval)
 		log.Infof("core auth auto-refresh started (interval=%s)", interval)
 	}
+
+	// Start session prewarmer if enabled.
+	s.cfgMu.RLock()
+	pwCfg := s.cfg.SessionPrewarmer
+	s.cfgMu.RUnlock()
+	s.applySessionPrewarmerConfig(pwCfg)
 
 	select {
 	case <-ctx.Done():
@@ -742,6 +810,11 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 
 		// legacy refresh loop removed; only stopping core auth manager below
+
+		// Stop the session prewarmer if running.
+		s.prewarmerMu.Lock()
+		s.stopSessionPrewarmerLocked()
+		s.prewarmerMu.Unlock()
 
 		if s.watcherCancel != nil {
 			s.watcherCancel()

@@ -30,6 +30,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/managementasset"
+	"github.com/router-for-me/CLIProxyAPI/v6/internal/prewarmer"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/util"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v6/sdk/access"
@@ -656,6 +657,11 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/kimi-auth-url", s.mgmt.RequestKimiToken)
 		mgmt.POST("/oauth-callback", s.mgmt.PostOAuthCallback)
 		mgmt.GET("/get-auth-status", s.mgmt.GetAuthStatus)
+
+		// Session prewarmer
+		mgmt.GET("/session-prewarmer/status", s.mgmt.GetSessionPrewarmerStatus)
+		mgmt.POST("/session-prewarmer/run", s.mgmt.PostSessionPrewarmerRun)
+		mgmt.POST("/session-prewarmer/run/:id", s.mgmt.PostSessionPrewarmerRunByID)
 	}
 }
 
@@ -1129,6 +1135,14 @@ func (s *Server) SetWebsocketAuthChangeHandler(fn func(bool, bool)) {
 		return
 	}
 	s.wsAuthChanged = fn
+}
+
+// SetSessionPrewarmer registers the prewarmer instance for management API endpoints.
+func (s *Server) SetSessionPrewarmer(pw *prewarmer.SessionPrewarmer) {
+	if s == nil {
+		return
+	}
+	managementHandlers.SetSessionPrewarmer(pw)
 }
 
 // (management handlers moved to internal/api/handlers/management)

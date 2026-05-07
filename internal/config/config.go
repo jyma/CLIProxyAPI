@@ -142,7 +142,48 @@ type Config struct {
 	// Payload defines default and override rules for provider payload parameters.
 	Payload PayloadConfig `yaml:"payload" json:"payload"`
 
+	// SessionPrewarmer configures the opt-in background session prewarmer that periodically
+	// creates or refreshes lightweight sessions for registered OAuth accounts.
+	SessionPrewarmer SessionPrewarmerConfig `yaml:"session-prewarmer" json:"session-prewarmer"`
+
 	legacyMigrationPending bool `yaml:"-" json:"-"`
+}
+
+// SessionPrewarmerConfig controls the background session prewarmer scheduler.
+// When enabled, the prewarmer refreshes OAuth sessions at the configured wall-clock times
+// so that sessions are warm when the user starts working.
+type SessionPrewarmerConfig struct {
+	// Enabled toggles the session prewarmer. Default is false (opt-in).
+	Enabled bool `yaml:"enabled" json:"enabled"`
+
+	// Timezone is the IANA timezone used for interpreting schedule times (e.g. "America/New_York").
+	// Defaults to the system's local timezone when empty or invalid.
+	Timezone string `yaml:"timezone,omitempty" json:"timezone,omitempty"`
+
+	// Providers restricts prewarming to the listed provider keys (e.g. ["codex", "claude"]).
+	// When empty, all OAuth providers are eligible.
+	Providers []string `yaml:"providers,omitempty" json:"providers,omitempty"`
+
+	// Schedules lists wall-clock times in "HH:MM" format at which prewarm runs execute.
+	// When empty (the default), the prewarmer switches to auto-expiry mode: each account
+	// is refreshed 1 minute after its session expires, regardless of wall-clock time.
+	Schedules []string `yaml:"schedules,omitempty" json:"schedules,omitempty"`
+
+	// MaxConcurrency limits concurrent prewarm operations. Default: 1.
+	MaxConcurrency int `yaml:"max-concurrency,omitempty" json:"max-concurrency,omitempty"`
+
+	// Jitter adds a random delay (duration string, e.g. "2m") before each prewarm run
+	// to avoid thundering-herd effects with many accounts. Default: "0s".
+	Jitter string `yaml:"jitter,omitempty" json:"jitter,omitempty"`
+
+	// RequestTimeout is the per-account prewarm timeout (duration string). Default: "90s".
+	RequestTimeout string `yaml:"request-timeout,omitempty" json:"request-timeout,omitempty"`
+
+	// SkipIfAccountDisabled skips accounts where Disabled is true. Default: true when set.
+	SkipIfAccountDisabled bool `yaml:"skip-if-account-disabled" json:"skip-if-account-disabled"`
+
+	// SkipIfKnownQuotaExhausted skips accounts whose quota is currently exhausted. Default: true when set.
+	SkipIfKnownQuotaExhausted bool `yaml:"skip-if-known-quota-exhausted" json:"skip-if-known-quota-exhausted"`
 }
 
 // ClaudeHeaderDefaults configures default header values injected into Claude API requests.
